@@ -886,6 +886,8 @@ def regenerate_manifests(repo_root: Path, raw_assigns: list[dict]) -> list[Path]
             sub = fpath[len(top) + 1:] if fpath.startswith(top + "/") else fpath
             lic = e.get("license", "") or ""
             contrib = e.get("contributor", "") or ""
+            if e.get("modified_by"):
+                contrib += f" (modified by {e['modified_by']})"
             if e.get("submitted_by"):
                 contrib += f" (submitted by {e['submitted_by']})"
             pr_raw = e.get("pr", "")

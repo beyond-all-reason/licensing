@@ -130,17 +130,23 @@ function recordFor(file, ledgers) {
     return {
       file, license: s.license || '', author: s.github_username || '', pr: s.pr,
       status: s.status === 'confirmed' ? 'confirmed' : 'intent', source: 'signature',
-      submitted_by: s.proxy_submitter || null,
+      submitted_by: s.proxy_submitter || null, derived_from: s.derived_from || null,
     };
   }
   return null;
 }
 
+// Covered by a record: a license, or an open intent that follows a source file.
+function covered(rec) {
+  return !!rec && (!!rec.license || (rec.status === 'intent' && !!rec.derived_from));
+}
+
 // Split a PR's files (pulls.listFiles items) by what the bot must do with them.
 // Only files the PR adds can be licensed by its author; edits and moves keep
 // their record. Intent counts as licensed; callers check status and pr.
+// `edited` lists every modified art file with its current record.
 function classifyPrFiles(prFiles, ledgers, cfg) {
-  const out = { artFiles: [], needsLicense: [], licensed: [], legacy: [], modified: [] };
+  const out = { artFiles: [], needsLicense: [], licensed: [], legacy: [], modified: [], edited: [] };
   for (const f of prFiles) {
     const file = f.filename;
     if (f.status === 'removed' || !isArt(file, cfg)) continue;
@@ -156,8 +162,11 @@ function classifyPrFiles(prFiles, ledgers, cfg) {
       }
       continue;
     }
-    if (rec && rec.license) {
-      out.licensed.push({ file, license: rec.license, author: rec.author, status: rec.status, pr: rec.pr });
+    if (f.status === 'modified') {
+      out.edited.push({ file, license: rec ? rec.license : '', author: rec ? rec.author : '', status: rec ? rec.status : 'none' });
+    }
+    if (covered(rec)) {
+      out.licensed.push({ file, license: rec.license, author: rec.author, status: rec.status, pr: rec.pr, derived_from: rec.derived_from || undefined });
       continue;
     }
     if (f.status === 'modified') {
@@ -252,28 +261,97 @@ function choiceBoxLines(cfg, docBase) {
   }).join('');
 }
 
-// PR-body section: a collapsed block per file and, for several files, one choice for all.
-function renderLicenseSection(cfg, files, docBase) {
+const SOURCE_PLACEHOLDER = 'path/to/source-file';
+const BULK_DERIVED_RE = /- \[x\] \*\*Derived from existing files\*\*/i;
+const DERIVED_LINE_RE = /- \[([ x])\] Derived from:?\s*`?([^`\s]+)`?/i;
+const REMADE_RE = /- \[x\] \*\*Remade from scratch\*\*/i;
+
+// Repository file a new file was most likely made from: same name, case-insensitive,
+// in the file's own folder tree when several share the name.
+function suggestSource(file, ledgers) {
+  const base = path.posix.basename(file).toLowerCase();
+  const dir = path.posix.dirname(file);
+  const hits = ledgers.assignments.map(a => a.file)
+    .filter(f => f !== file && path.posix.basename(f).toLowerCase() === base);
+  if (hits.length <= 1) return hits[0] || null;
+  const near = hits.filter(f => dir.startsWith(path.posix.dirname(f) + '/'));
+  return near.length === 1 ? near[0] : null;
+}
+
+function recordNote(e) {
+  if (e.license) return `${e.author || 'unknown author'}, ${e.license}`;
+  if (e.status === 'awaiting') return `${e.author}, awaiting consent`;
+  return 'no record yet';
+}
+
+// Ticked blocks of an earlier section, by marker, so a re-render keeps them.
+function tickedBlocks(previous) {
+  const m = (previous || '').replace(/\r\n/g, '\n').match(SECTION_RE);
+  const out = new Map();
+  if (!m) return out;
+  const re = /<!-- (BAR-FILE-BLOCK|BAR-EDIT-BLOCK) file="([^"]+)" -->[\s\S]*?<!-- END-\1 file="[^"]+" -->/g;
+  let b;
+  while ((b = re.exec(m[1])) !== null) if (/- \[x\]/i.test(b[0])) out.set(`${b[1]}:${b[2]}`, b[0]);
+  const all = m[1].match(/<!-- BAR-ALL-FILES -->[\s\S]*?<!-- END-BAR-ALL-FILES -->/);
+  if (all && /- \[x\]/i.test(all[0])) out.set('BAR-ALL-FILES', all[0]);
+  return out;
+}
+
+// PR-body section: a block per new file, one choice for all, a remade block per edited file.
+// opts: sources (file -> suggested source), edited (classifyPrFiles().edited),
+// previous (current PR body; its ticked blocks are kept).
+function renderLicenseSection(cfg, files, docBase, opts = {}) {
   const boxes = choiceBoxLines(cfg, docBase);
+  const edited = opts.edited || [];
+  const sources = opts.sources || {};
+  const keep = tickedBlocks(opts.previous);
   const several = files.length > 1;
   let out = '\n\n<!-- BAR-LICENSE-SELECTION -->\n---\n\n## \u{1F4CB} License Selection\n\n';
-  out += several
-    ? '> Tick one license under **All files** to use it for every file, or expand a file to choose for it alone; a choice on a file wins. Then post `/confirm-license`.\n\n'
-    : '> Tick a license for the file below, then post `/confirm-license`.\n\n';
+  if (files.length) {
+    out += several
+      ? '> Tick one choice under **All new files** to use it for every new file, or expand a file to choose for it alone; a choice on a file wins. Then post `/confirm-license`.\n\n'
+      : '> Tick a choice for the new file below, then post `/confirm-license`.\n\n';
+    out += '> A recolour, resize or edit of a file already in the repository is **derived**: it keeps that file\'s author and license.\n\n';
+  }
   out += '> You retain copyright in every case.\n\n';
   if (several) {
-    out += `<!-- BAR-ALL-FILES -->\n**All files (${files.length})** (tick one to use it for every file):\n${boxes}\n<!-- END-BAR-ALL-FILES -->\n\n`;
+    const fresh = `<!-- BAR-ALL-FILES -->\n**All new files (${files.length})** (tick one to use it for every file):\n${boxes}`
+      + '- [ ] **Derived from existing files** — each file keeps the author and license of the file named in its block\n'
+      + '<!-- END-BAR-ALL-FILES -->';
+    const old = keep.get('BAR-ALL-FILES');
+    out += (old ? old.replace(/\*\*All (?:new )?files \(\d+\)\*\*/, `**All new files (${files.length})**`) : fresh) + '\n\n';
   }
   for (const f of files) {
+    const old = keep.get(`BAR-FILE-BLOCK:${f}`);
+    if (old) { out += old + '\n\n'; continue; }
+    const src = sources[f];
     out += `<!-- BAR-FILE-BLOCK file="${f}" -->\n`
       + `<details${several ? '' : ' open'}>\n`
       + `<summary><strong>${f.replace(/`/g, '\\`')}</strong></summary>\n\n`
-      + `**License** (tick exactly one${several ? ', or leave empty to follow All files' : ''}):\n${boxes}\n`
+      + `**License** (tick exactly one${several ? ', or leave empty to follow All new files' : ''}):\n${boxes}`
+      + `- [ ] Derived from \`${src || SOURCE_PLACEHOLDER}\` ← ${src ? 'correct the path if it is another file' : 'replace with the file it was made from'}\n\n`
       + '**Authorship** (tick only if submitting on behalf of another person):\n'
       + '- [ ] I am submitting this file on behalf of another person\n'
       + '  Original author: `@username` ← replace with their GitHub handle\n\n'
       + '</details>\n\n'
       + `<!-- END-BAR-FILE-BLOCK file="${f}" -->\n\n`;
+  }
+  if (edited.length) {
+    out += `### Edited existing files (${edited.length})\n\n`
+      + '> Fixes and tweaks need nothing: each file keeps its recorded author and license. Expand a file only if it was remade from scratch.\n\n';
+    const nested = boxes.replace(/^- /gm, '  - ');
+    for (const e of edited) {
+      const old = keep.get(`BAR-EDIT-BLOCK:${e.file}`);
+      if (old) { out += old + '\n\n'; continue; }
+      out += `<!-- BAR-EDIT-BLOCK file="${e.file}" -->\n`
+        + '<details>\n'
+        + `<summary>${e.file.replace(/`/g, '\\`')} — ${recordNote(e)}</summary>\n\n`
+        + '- [ ] **Remade from scratch** — nothing of the old file is left; record a new author and license:\n'
+        + nested
+        + '\n  Made by someone else: `@username` ← replace with their GitHub handle, or leave it if you made it\n\n'
+        + '</details>\n\n'
+        + `<!-- END-BAR-EDIT-BLOCK file="${e.file}" -->\n\n`;
+    }
   }
   return out + '<!-- END-BAR-LICENSE-SELECTION -->';
 }
@@ -283,42 +361,79 @@ function withLicenseSection(body, section) {
   return (body || '').replace(SECTION_RE, '').trimEnd() + section;
 }
 
-// True for an untouched section without the all-files choice on a PR with several files.
-function sectionOutdated(body, fileCount) {
-  const m = (body || '').match(SECTION_RE);
-  return !!m && fileCount > 1 && !ALL_FILES_RE.test(m[1]) && !/- \[x\]/i.test(m[1]);
+// True when the body has no section or one that differs from the given render.
+function sectionChanged(body, section) {
+  const m = (body || '').replace(/\r\n/g, '\n').match(SECTION_RE);
+  return !m || m[0] !== section.trim();
+}
+
+function handleAfter(content, label) {
+  const after = content.split(label)[1] || '';
+  return [...after.matchAll(/@`?([A-Za-z0-9][A-Za-z0-9-]*)`?/g)].map(x => x[1]).find(h => h.toLowerCase() !== 'username') || null;
 }
 
 // Reads the ticked boxes: null without a section, else selections per file and the problems found.
+// A selection is { license, creditedAuthor, derivedFrom, remade }.
 function parseLicenseSection(body, cfg, prAuthor) {
-  const m = (body || '').match(SECTION_RE);
+  const m = (body || '').replace(/\r\n/g, '\n').match(SECTION_RE);
   if (!m) return null;
+  const me = (prAuthor || '').toLowerCase();
   const ids = text => [...text.matchAll(TICKED_RE)].map(x => x[1]).filter(id => cfg.pr_choices.includes(id));
   const selections = new Map();
   const errors = [];
   const all = m[1].match(ALL_FILES_RE);
   const bulk = all ? ids(all[1]) : [];
-  if (bulk.length > 1) errors.push({ file: 'All files', problem: 'more than one license box ticked' });
+  const bulkDerived = !!all && BULK_DERIVED_RE.test(all[1]);
+  const bulkCount = bulk.length + (bulkDerived ? 1 : 0);
+  if (bulkCount > 1) errors.push({ file: 'All new files', problem: 'more than one box ticked' });
   const blockRe = /<!-- BAR-FILE-BLOCK file="([^"]+)" -->([\s\S]*?)<!-- END-BAR-FILE-BLOCK file="[^"]+" -->/g;
   let block;
   while ((block = blockRe.exec(m[1])) !== null) {
     const [, file, content] = block;
     const ticked = ids(content);
-    if (ticked.length > 1) { errors.push({ file, problem: 'more than one license box ticked' }); continue; }
-    const license = ticked[0] || (bulk.length === 1 ? bulk[0] : null);
-    if (!license) {
-      if (bulk.length === 0) errors.push({ file, problem: 'no license box ticked' });
+    const line = content.match(DERIVED_LINE_RE);
+    const derivedHere = !!line && line[1].toLowerCase() === 'x';
+    if (ticked.length + (derivedHere ? 1 : 0) > 1) { errors.push({ file, problem: 'more than one box ticked' }); continue; }
+    let license = ticked[0] || null;
+    let derived = derivedHere;
+    if (!license && !derived) {
+      if (bulkCount !== 1) {
+        if (bulkCount === 0) errors.push({ file, problem: 'no box ticked' });
+        continue;
+      }
+      license = bulk[0] || null;
+      derived = bulkDerived;
+    }
+    const proxy = /- \[x\] I am submitting this file on behalf of another person/i.test(content);
+    if (derived) {
+      const src = line ? line[2].replace(/^\.?\//, '') : '';
+      if (!src || src === SOURCE_PLACEHOLDER) { errors.push({ file, problem: 'derived, but no source file named' }); continue; }
+      if (src === file) { errors.push({ file, problem: 'a file cannot be derived from itself' }); continue; }
+      if (proxy) { errors.push({ file, problem: 'a derived file keeps its source\'s author; untick "on behalf of another person"' }); continue; }
+      selections.set(file, { license: null, creditedAuthor: null, derivedFrom: src, remade: false });
       continue;
     }
     let creditedAuthor = null;
-    if (/- \[x\] I am submitting this file on behalf of another person/i.test(content)) {
-      const after = content.split(/Original author:/i)[1] || '';
-      const handle = [...after.matchAll(/@`?([A-Za-z0-9][A-Za-z0-9-]*)`?/g)].map(x => x[1]).find(h => h.toLowerCase() !== 'username');
+    if (proxy) {
+      const handle = handleAfter(content, /Original author:/i);
       if (!handle) { errors.push({ file, problem: 'proxy ticked but no original author handle filled in' }); continue; }
-      if (handle.toLowerCase() === (prAuthor || '').toLowerCase()) { errors.push({ file, problem: 'original author cannot be yourself' }); continue; }
+      if (handle.toLowerCase() === me) { errors.push({ file, problem: 'original author cannot be yourself' }); continue; }
       creditedAuthor = handle;
     }
-    selections.set(file, { license, creditedAuthor });
+    selections.set(file, { license, creditedAuthor, derivedFrom: null, remade: false });
+  }
+  const editRe = /<!-- BAR-EDIT-BLOCK file="([^"]+)" -->([\s\S]*?)<!-- END-BAR-EDIT-BLOCK file="[^"]+" -->/g;
+  while ((block = editRe.exec(m[1])) !== null) {
+    const [, file, content] = block;
+    const ticked = ids(content);
+    if (!REMADE_RE.test(content)) {
+      if (ticked.length) errors.push({ file, problem: 'license ticked without "Remade from scratch"' });
+      continue;
+    }
+    if (ticked.length !== 1) { errors.push({ file, problem: 'remade: tick exactly one license' }); continue; }
+    const handle = handleAfter(content, /Made by someone else:/i);
+    const creditedAuthor = handle && handle.toLowerCase() !== me ? handle : null;
+    selections.set(file, { license: ticked[0], creditedAuthor, derivedFrom: null, remade: true });
   }
   return { selections, errors };
 }
@@ -388,6 +503,7 @@ function renderManifest(top, entries, cfg) {
     const sub = fpath.startsWith(top + '/') ? fpath.slice(top.length + 1) : fpath;
     const lic = e.license || '';
     let contrib = e.contributor || '';
+    if (e.modified_by) contrib += ` (modified by ${e.modified_by})`;
     if (e.submitted_by) contrib += ` (submitted by ${e.submitted_by})`;
     const date = (e.date || '').split('T')[0];
     let licCell = lic ? `\`${lic}\`` : '';
@@ -437,9 +553,9 @@ function regenerateManifests(cfg, assignments, tops) {
 
 module.exports = {
   DEFAULT_CONFIG, loadConfig, extOf, isCode, isNonAsset, isArt, artTopForPath,
-  readJson, writeJson, loadLedgers, saveLedgers, recordFor, classifyPrFiles,
+  readJson, writeJson, loadLedgers, saveLedgers, recordFor, covered, classifyPrFiles, suggestSource,
   licenseName, licenseLabel, allLicenseLabels, applyRenames, byFile, renderManifest, regenerateManifests,
   ledgerNamesFor, ledgerNameFor, awaitingRowsFor, parseConsentChoice, applyConsent,
   consentAlias, consentChoiceLines,
-  renderLicenseSection, withLicenseSection, sectionOutdated, parseLicenseSection,
+  renderLicenseSection, withLicenseSection, sectionChanged, parseLicenseSection,
 };

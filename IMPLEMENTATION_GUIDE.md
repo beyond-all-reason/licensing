@@ -60,10 +60,14 @@ The workflow runs in the calling repository: `github.*` is the caller's context,
 1. **PR opened/updated with art files** → `detect-assets` job identifies art/audio
    files by extension and directory. `cla-check` injects a `<!-- BAR-LICENSE-SELECTION -->`
    section into the contributor's own PR description, then posts a pointer comment.
-   The section has one collapsed block per file with the license boxes and the
-   proxy box. With several files it starts with an **All files** block: a box
-   ticked there applies to every file whose own boxes are empty. An untouched
-   section in the earlier layout is replaced on the next push.
+   The section has one collapsed block per new file with the license boxes, a
+   **Derived from** box and the proxy box. With several files it starts with an
+   **All new files** block: a box ticked there applies to every file whose own
+   boxes are empty. Each edited existing file gets a block with a **Remade from
+   scratch** box. The section is re-rendered on every push; blocks with a ticked
+   box are kept as they are, so new files are added without losing choices.
+   The **Derived from** path is pre-filled with a ledger file of the same name
+   (case-insensitive; the one in the file's own folder tree if several match).
 
 2. **Contributor ticks boxes** → nothing fires. Boxes are read only on command.
 
@@ -80,6 +84,19 @@ The workflow runs in the calling repository: `github.*` is the caller's context,
     then replies `/confirm-authorship` to confirm, which flips
     `proxy_status` to `"confirmed"`. The records remain `status: "intent"` until
     merge.
+
+3b. **Derived file** → `Derived from <path>` records an intent with `derived_from`
+    and the source's current license (empty when the source awaits consent). It
+    counts as covered. On merge the row takes the source's license and contributor
+    as they are then, with `modified_by` set to the submitter and
+    `status: "awaiting_license"` when the source has no license yet, so the original
+    author's consent on an issue covers the copy too.
+
+3c. **Remade from scratch** → an edited file marked remade needs one license and
+    optionally a maker's handle (proxy flow). On merge its row is replaced: new
+    `license`, `contributor`, `pr`, `date`, the old contributor and license under
+    `replaces`. The PR gets the `asset: replaced` label. Plain edits never prompt
+    and never change a row.
 
 4. **Want to change choice?** → edit boxes, post `/confirm-license` again after the
    rate-limit window. Old intent entry is removed and replaced.
@@ -108,21 +125,23 @@ The workflow runs in the calling repository: `github.*` is the caller's context,
 
 | Command | Who can use | Effect |
 |---|---|---|
-| `/confirm-license` | PR author only | Reads checkbox state, records license intent (and optional proxy authorship declaration) for files the PR adds |
+| `/confirm-license` | PR author only | Reads checkbox state, records license intent (optional proxy authorship, derived source, remade mark) for files the PR adds and edited files marked remade |
 | `/confirm-authorship` | Tagged proxy artist only | Confirms files are theirs and approves the chosen license |
-| `I replaced these files from scratch` | PR author only | Swaps `needs-licensing-review` → `asset: replaced` label |
 
 Edits and moves of assets that already exist in the repository never prompt for a
-license. The bot lists them as "existing assets edited, license unchanged", with the
-recorded license, the author whose consent is still pending, or "no record yet".
+license. The bot lists them as "Existing files edited", with the recorded license,
+the author whose consent is still pending, or "no record yet"; only a file marked
+**Remade from scratch** gets a new row.
 
 ### Labels applied by the bot
 
 | Label | When |
 |---|---|
 | `license: BAR-CLA`, `license: CC-BY-SA-4.0`, … | One label per license chosen in the PR; names come from `licenses.<id>.label` in `.github/licensing.json` |
-| `needs-licensing-review` | Modified existing art files detected, no declaration yet |
-| `asset: replaced` | Contributor declared full scratch replacement |
+| `asset: replaced` | `/confirm-license` recorded at least one file as remade from scratch |
+
+`needs-licensing-review` is no longer set; the PR check removes it where an older
+run added it.
 
 Labels are reconciled on every `/confirm-license`: labels for licenses no longer chosen are removed.
 
@@ -207,9 +226,11 @@ Flat JSON array, one entry per merged file:
   `.github/contributors.json` maps to their login, else the login itself. The
   audit ledger uses the same names, so one person keeps one spelling.
 - `submitted_by` appears only when the file was contributed via the proxy flow.
+- `derived_from` and `modified_by` appear on files made from another ledger file;
+  `replaces` on files remade from scratch.
 - **First writer wins**: if a subsequent PR re-touches a file that already has an
-  assignment, the original entry is preserved. Reassignment requires a maintainer
-  edit (or the `asset: replaced` flow with a manual ledger update).
+  assignment, the original entry is preserved unless the PR marks it remade from
+  scratch; any other reassignment is a maintainer edit.
 
 ### Per-folder `LICENSE_MANIFEST.md` manifests
 

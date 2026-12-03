@@ -110,7 +110,7 @@ parsed = lib.parseLicenseSection(tick(tick(section, 'CC-BY-SA-4.0', 0), 'License
 assert.strictEqual(parsed.selections.get('unitpics/b.png').license, 'LicenseRef-BAR-CLA-1.0', 'a file choice wins');
 assert.strictEqual(parsed.selections.get('unitpics/a.png').license, 'CC-BY-SA-4.0');
 parsed = lib.parseLicenseSection(tick(tick(section, 'CC-BY-SA-4.0', 0), 'LicenseRef-BAR-CLA-1.0', 0), cfg, 'me');
-assert.deepStrictEqual(parsed.errors, [{ file: 'All files', problem: 'more than one license box ticked' }]);
+assert.deepStrictEqual(parsed.errors, [{ file: 'All new files', problem: 'more than one box ticked' }]);
 parsed = lib.parseLicenseSection(tick(section, 'LicenseRef-BAR-CLA-1.0', 1), cfg, 'me');
 assert.strictEqual(parsed.selections.size, 1);
 assert.strictEqual(parsed.errors.length, 2, 'files left empty without an all-files choice');
@@ -120,14 +120,93 @@ const proxied = tick(section, 'CC-BY-SA-4.0', 0)
 parsed = lib.parseLicenseSection(proxied, cfg, 'me');
 assert.strictEqual(parsed.selections.get('unitpics/a.png').creditedAuthor, 'someone');
 assert.strictEqual(parsed.selections.get('unitpics/b.png').creditedAuthor, null);
-const oldStyle = section.replace(/<!-- BAR-ALL-FILES -->[\s\S]*?<!-- END-BAR-ALL-FILES -->\n\n/, '');
-assert.strictEqual(lib.sectionOutdated(oldStyle, 3), true);
-assert.strictEqual(lib.sectionOutdated(tick(oldStyle, 'CC-BY-SA-4.0', 0), 3), false, 'ticked sections are left alone');
-assert.strictEqual(lib.sectionOutdated(section, 3), false);
-assert.strictEqual(lib.sectionOutdated(one, 1), false);
-const swapped = lib.withLicenseSection('My PR text' + oldStyle + '\n', section);
+const swapped = lib.withLicenseSection('My PR text\n\n<!-- BAR-LICENSE-SELECTION -->old<!-- END-BAR-LICENSE-SELECTION -->\n', section);
 assert.ok(swapped.startsWith('My PR text\n\n<!-- BAR-LICENSE-SELECTION -->'));
 assert.strictEqual((swapped.match(/<!-- BAR-LICENSE-SELECTION -->/g) || []).length, 1);
+assert.strictEqual(lib.sectionChanged('text' + section, section), false);
+assert.strictEqual(lib.sectionChanged(('text' + section).replace(/\n/g, '\r\n'), section), false, 'CRLF bodies compare equal');
+assert.strictEqual(lib.sectionChanged('text', section), true);
+
+// Derived files: suggestion, rendering, parsing
+const derLedgers = { signatures: [], assignments: [
+  { file: 'unitpics/armaap.dds', license: '', contributor: 'Hornet', status: 'awaiting_license' },
+  { file: 'unitpics/LEGESTOR.dds', license: 'CC-BY-SA-4.0', contributor: 'Cremuss' },
+  { file: 'unitpics/x/dup.png', license: 'MIT', contributor: 'A' },
+  { file: 'objects3d/dup.png', license: 'MIT', contributor: 'B' },
+  { file: 'sounds/a/dup2.wav', license: 'MIT', contributor: 'A' },
+  { file: 'sounds/b/dup2.wav', license: 'MIT', contributor: 'B' },
+], flags: null };
+assert.strictEqual(lib.suggestSource('unitpics/scavengers/armaap.dds', derLedgers), 'unitpics/armaap.dds');
+assert.strictEqual(lib.suggestSource('unitpics/scavengers/legestor.dds', derLedgers), 'unitpics/LEGESTOR.dds', 'name match ignores case');
+assert.strictEqual(lib.suggestSource('unitpics/x/y/dup.png', derLedgers), 'unitpics/x/dup.png', 'own folder tree wins');
+assert.strictEqual(lib.suggestSource('sounds/c/dup2.wav', derLedgers), null, 'ambiguous: no guess');
+assert.strictEqual(lib.suggestSource('unitpics/none.png', derLedgers), null);
+const derFiles = ['unitpics/scavengers/armaap.dds', 'unitpics/scavengers/legestor.dds', 'unitpics/scavengers/fresh.dds'];
+const derSources = { 'unitpics/scavengers/armaap.dds': 'unitpics/armaap.dds', 'unitpics/scavengers/legestor.dds': 'unitpics/LEGESTOR.dds' };
+const derSec = lib.renderLicenseSection(cfg, derFiles, 'https://example.org/r/blob/main', { sources: derSources });
+assert.ok(derSec.includes('- [ ] Derived from `unitpics/armaap.dds`'));
+assert.ok(derSec.includes('- [ ] Derived from `path/to/source-file`'));
+const bulkDerived = derSec.replace('- [ ] **Derived from existing files**', '- [x] **Derived from existing files**');
+parsed = lib.parseLicenseSection(bulkDerived, cfg, 'me');
+assert.deepStrictEqual(parsed.errors, [{ file: 'unitpics/scavengers/fresh.dds', problem: 'derived, but no source file named' }]);
+assert.deepStrictEqual(parsed.selections.get('unitpics/scavengers/armaap.dds'), { license: null, creditedAuthor: null, derivedFrom: 'unitpics/armaap.dds', remade: false });
+parsed = lib.parseLicenseSection(tick(bulkDerived, 'LicenseRef-BAR-CLA-1.0', 3), cfg, 'me');
+assert.deepStrictEqual(parsed.errors, [], 'a license on the file wins over all-files derived');
+assert.strictEqual(parsed.selections.get('unitpics/scavengers/fresh.dds').license, 'LicenseRef-BAR-CLA-1.0');
+parsed = lib.parseLicenseSection(tick(derSec, 'CC-BY-SA-4.0', 0).replace('- [ ] Derived from `unitpics/armaap.dds`', '- [x] Derived from `unitpics/armaap.dds`'), cfg, 'me');
+assert.strictEqual(parsed.selections.get('unitpics/scavengers/armaap.dds').derivedFrom, 'unitpics/armaap.dds', 'derived on the file wins over an all-files license');
+assert.strictEqual(parsed.selections.get('unitpics/scavengers/fresh.dds').license, 'CC-BY-SA-4.0');
+parsed = lib.parseLicenseSection(tick(bulkDerived, 'CC-BY-SA-4.0', 0), cfg, 'me');
+assert.deepStrictEqual(parsed.errors[0], { file: 'All new files', problem: 'more than one box ticked' });
+const derOne = lib.renderLicenseSection(cfg, ['unitpics/scavengers/armaap.dds'], 'https://example.org/r/blob/main', { sources: derSources });
+parsed = lib.parseLicenseSection(derOne.replace('- [ ] Derived from', '- [x] Derived from')
+  .replace('- [ ] I am submitting', '- [x] I am submitting').replace('`@username`', '`@someone`'), cfg, 'me');
+assert.strictEqual(parsed.errors.length, 1, 'derived and on behalf of someone do not mix');
+parsed = lib.parseLicenseSection(derOne.replace('- [ ] Derived from `unitpics/armaap.dds`', '- [x] Derived from unitpics/other.dds'), cfg, 'me');
+assert.strictEqual(parsed.selections.get('unitpics/scavengers/armaap.dds').derivedFrom, 'unitpics/other.dds', 'a typed path without backticks counts');
+
+// Edited files: remade from scratch
+const edited = [
+  { file: 'bitmaps/gpl/sporetrail_xl.tga', license: 'GPL-2.0-or-later', author: 'ForbodingAngel', status: 'confirmed' },
+  { file: 'objects3d/turret.s3o', license: '', author: 'FireStorm', status: 'awaiting' },
+];
+const edSec = lib.renderLicenseSection(cfg, [], 'https://example.org/r/blob/main', { edited });
+assert.ok(edSec.includes('bitmaps/gpl/sporetrail_xl.tga — ForbodingAngel, GPL-2.0-or-later'));
+assert.ok(edSec.includes('objects3d/turret.s3o — FireStorm, awaiting consent'));
+assert.ok(!edSec.includes('BAR-ALL-FILES'));
+parsed = lib.parseLicenseSection(edSec, cfg, 'me');
+assert.deepStrictEqual(parsed, { selections: new Map(), errors: [] }, 'untouched edit blocks need nothing');
+const remadeBody = edSec.replace('- [ ] **Remade from scratch**', '- [x] **Remade from scratch**');
+parsed = lib.parseLicenseSection(remadeBody, cfg, 'me');
+assert.deepStrictEqual(parsed.errors, [{ file: 'bitmaps/gpl/sporetrail_xl.tga', problem: 'remade: tick exactly one license' }]);
+const remadeByOther = tick(remadeBody, 'CC-BY-SA-4.0', 0).replace('Made by someone else: `@username`', 'Made by someone else: `@Protar1458`');
+parsed = lib.parseLicenseSection(remadeByOther, cfg, 'me');
+assert.deepStrictEqual(parsed.errors, []);
+assert.deepStrictEqual(parsed.selections.get('bitmaps/gpl/sporetrail_xl.tga'), { license: 'CC-BY-SA-4.0', creditedAuthor: 'Protar1458', derivedFrom: null, remade: true });
+parsed = lib.parseLicenseSection(tick(remadeBody, 'CC-BY-SA-4.0', 0), cfg, 'me');
+assert.strictEqual(parsed.selections.get('bitmaps/gpl/sporetrail_xl.tga').creditedAuthor, null, 'made by the PR author');
+parsed = lib.parseLicenseSection(tick(edSec, 'CC-BY-SA-4.0', 1), cfg, 'me');
+assert.deepStrictEqual(parsed.errors, [{ file: 'objects3d/turret.s3o', problem: 'license ticked without "Remade from scratch"' }]);
+
+// Re-rendering keeps ticked blocks and adds new files
+const firstRender = lib.renderLicenseSection(cfg, ['unitpics/a.png', 'unitpics/b.png'], 'https://example.org/r/blob/main', { edited });
+const userTicked = 'Body' + tick(firstRender, 'LicenseRef-BAR-CLA-1.0', 2).replace('- [ ] **Remade from scratch**', '- [x] **Remade from scratch**');
+const rerender = lib.renderLicenseSection(cfg, ['unitpics/a.png', 'unitpics/b.png', 'unitpics/c.png'], 'https://example.org/r/blob/main', { edited, previous: userTicked });
+parsed = lib.parseLicenseSection(rerender, cfg, 'me');
+assert.strictEqual(parsed.selections.get('unitpics/b.png').license, 'LicenseRef-BAR-CLA-1.0', 'ticked file block kept');
+assert.ok(rerender.includes('<!-- BAR-FILE-BLOCK file="unitpics/c.png" -->'));
+assert.ok(rerender.includes('**All new files (3)**'));
+assert.ok(/- \[x\] \*\*Remade from scratch\*\*/.test(rerender), 'ticked edit block kept');
+assert.strictEqual(lib.sectionChanged(userTicked, lib.renderLicenseSection(cfg, ['unitpics/a.png', 'unitpics/b.png'], 'https://example.org/r/blob/main', { edited, previous: userTicked })), false, 'same files: no rewrite');
+
+// Derived intents count as covered even when the source awaits consent
+const covLedgers = { signatures: [{ file: 'unitpics/scavengers/armaap.dds', license: '', github_username: 'me', status: 'intent', pr: 9, derived_from: 'unitpics/armaap.dds' }], assignments: derLedgers.assignments, flags: null };
+const cov = lib.classifyPrFiles([{ filename: 'unitpics/scavengers/armaap.dds', status: 'added' }, { filename: 'unitpics/armaap.dds', status: 'modified' }], covLedgers, cfg);
+assert.deepStrictEqual(cov.needsLicense, []);
+assert.strictEqual(cov.licensed[0].derived_from, 'unitpics/armaap.dds');
+assert.deepStrictEqual(cov.edited.map(e => [e.file, e.status, e.author]), [['unitpics/armaap.dds', 'awaiting', 'Hornet']]);
+const mdDerived = lib.renderManifest('unitpics', [{ file: 'unitpics/scavengers/armaap.dds', license: '', contributor: 'Hornet', modified_by: 'Egzothicki', status: 'awaiting_license', pr: 9, date: '2026-12-03' }], cfg);
+assert.ok(mdDerived.includes('| `scavengers/armaap.dds` | _awaiting license_ | Hornet (modified by Egzothicki) | #9 | 2026-12-03 |'));
 
 // Consent helpers
 assert.deepStrictEqual(lib.ledgerNamesFor('PtaQQ', cfg), ['PtaQQ', 'PtaQ']);

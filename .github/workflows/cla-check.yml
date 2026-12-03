@@ -29,8 +29,6 @@ jobs:
     outputs:
       has_art_assets: ${{ steps.check-files.outputs.has_art_assets }}
       art_files_count: ${{ steps.check-files.outputs.art_files_count }}
-      has_replaced_art_assets: ${{ steps.check-files.outputs.has_replaced_art_assets }}
-      replaced_art_files_list: ${{ steps.check-files.outputs.replaced_art_files_list }}
     steps:
       - name: Checkout licensing rules (base branch)
         uses: actions/checkout@v4
@@ -62,15 +60,9 @@ jobs:
               per_page: 100,
             });
             const art = files.filter(f => f.status !== 'removed' && lib.isArt(f.filename, cfg));
-            const modified = art.filter(f => f.status === 'modified');
-            const list = arr => arr.length > 10
-              ? arr.slice(0, 10).map(f => f.filename).join('\n') + `\n... and ${arr.length - 10} more files`
-              : arr.map(f => f.filename).join('\n');
             core.setOutput('has_art_assets', art.length > 0 ? 'true' : 'false');
             core.setOutput('art_files_count', String(art.length));
-            core.setOutput('has_replaced_art_assets', modified.length > 0 ? 'true' : 'false');
-            core.setOutput('replaced_art_files_list', list(modified));
-            console.log(`${art.length} art file(s), ${modified.length} modified existing asset(s)`);
+            console.log(`${art.length} art file(s)`);
 
   # Job 2: compare the PR's art files with the ledgers, inject the selection section
   cla-check:
@@ -95,7 +87,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Determine license status per file
+      - name: Determine license status per file and render the selection section
         id: cla-status
         uses: actions/github-script@v7
         with:
@@ -103,69 +95,66 @@ jobs:
             const lib = require(`${process.env.GITHUB_WORKSPACE}/.licensing/.github/scripts/licensing.js`);
             const cfg = lib.loadConfig();
             const ledgers = lib.loadLedgers(cfg);
+            const at = { owner: context.repo.owner, repo: context.repo.repo };
             const prNumber = context.payload.pull_request.number;
             const prAuthor = context.payload.pull_request.user.login;
-            const prBody = context.payload.pull_request.body || '';
+            // The event payload can trail ticks made since it fired.
+            const { data: pr } = await github.rest.pulls.get({ ...at, pull_number: prNumber });
+            const prBody = pr.body || '';
 
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-              per_page: 100,
-            });
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...at, pull_number: prNumber, per_page: 100 });
             const c = lib.classifyPrFiles(files, ledgers, cfg);
+            const editedSet = new Set(c.edited.map(e => e.file));
+            const mine = c.licensed.filter(x => x.status === 'intent' && x.pr === prNumber && !editedSet.has(x.file)).map(x => x.file);
+            const blockFiles = [...c.needsLicense, ...mine];
+            const pending = [...new Set(ledgers.signatures
+              .filter(s => s.pr === prNumber && s.status === 'intent' && s.proxy_status === 'pending-author-confirmation')
+              .map(s => s.github_username))];
 
-            core.setOutput('licensed_files', JSON.stringify(c.licensed));
+            const status = c.needsLicense.length ? 'needs_choice' : pending.length ? 'awaiting_authorship' : 'covered';
+            core.setOutput('status', status);
+            core.setOutput('licensed_files', JSON.stringify(c.licensed.filter(x => !editedSet.has(x.file))));
             core.setOutput('unlicensed_files', JSON.stringify(c.needsLicense));
-            core.setOutput('legacy_files', JSON.stringify(c.legacy));
-            core.setOutput('licensed_count', String(c.licensed.length));
+            core.setOutput('legacy_files', JSON.stringify(c.legacy.filter(x => !editedSet.has(x.file))));
+            core.setOutput('edited_files', JSON.stringify(c.edited));
             core.setOutput('unlicensed_count', String(c.needsLicense.length));
+            core.setOutput('edited_count', String(c.edited.length));
+            core.setOutput('pending_authors', pending.map(a => '@' + a).join(', '));
 
-            if (c.needsLicense.length === 0) {
-              core.setOutput('status', 'all_licensed');
-              console.log(`${c.artFiles.length} art file(s): nothing to license in this PR.`);
+            if (pr.labels.some(l => l.name === 'needs-licensing-review')) {
+              try {
+                await github.rest.issues.removeLabel({ ...at, issue_number: prNumber, name: 'needs-licensing-review' });
+              } catch (e) { /* already gone */ }
+            }
+
+            if (blockFiles.length === 0 && c.edited.length === 0) {
+              console.log(`${c.artFiles.length} art file(s): nothing to choose in this PR.`);
               return;
             }
-            if (/<!-- BAR-LICENSE-SELECTION -->/.test(prBody) && !lib.sectionOutdated(prBody, c.needsLicense.length)) {
-              core.setOutput('status', 'awaiting_choice');
-              console.log(`${prAuthor}: section present, awaiting /confirm-license`);
-              return;
+            const sources = {};
+            for (const f of blockFiles) {
+              const rec = lib.recordFor(f, ledgers);
+              const s = (rec && rec.derived_from) || lib.suggestSource(f, ledgers);
+              if (s) sources[f] = s;
             }
-            core.setOutput('status', 'needs_injection');
-
-      - name: Inject license selection into PR body
-        if: steps.cla-status.outputs.status == 'needs_injection'
-        uses: actions/github-script@v7
-        env:
-          UNLICENSED: ${{ steps.cla-status.outputs.unlicensed_files }}
-        with:
-          script: |
-            const lib = require(`${process.env.GITHUB_WORKSPACE}/.licensing/.github/scripts/licensing.js`);
-            const cfg = lib.loadConfig();
-            const prNumber = context.payload.pull_request.number;
-            const prBody = context.payload.pull_request.body || '';
-            const unlicensed = JSON.parse(process.env.UNLICENSED || '[]');
             const branch = context.payload.repository.default_branch;
-            const repoUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}`;
-
-            const section = lib.renderLicenseSection(cfg, unlicensed, `${repoUrl}/blob/${branch}`);
-
-            await github.rest.pulls.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-              body: lib.withLicenseSection(prBody, section),
-            });
+            const docBase = `https://github.com/${at.owner}/${at.repo}/blob/${branch}`;
+            const section = lib.renderLicenseSection(cfg, blockFiles, docBase, { sources, edited: c.edited, previous: prBody });
+            if (!lib.sectionChanged(prBody, section)) return;
+            core.setOutput('section_new', /<!-- BAR-LICENSE-SELECTION -->/.test(prBody) ? 'false' : 'true');
+            await github.rest.pulls.update({ ...at, pull_number: prNumber, body: lib.withLicenseSection(prBody, section) });
+            console.log(`Section written: ${blockFiles.length} new file(s), ${c.edited.length} edited file(s).`);
 
       - name: Post / update pointer comment
         if: >-
-          steps.cla-status.outputs.status == 'needs_injection' ||
-          steps.cla-status.outputs.status == 'awaiting_choice'
+          steps.cla-status.outputs.status == 'needs_choice' ||
+          steps.cla-status.outputs.section_new == 'true'
         uses: actions/github-script@v7
         env:
           UNLICENSED: ${{ steps.cla-status.outputs.unlicensed_files }}
           LICENSED: ${{ steps.cla-status.outputs.licensed_files }}
           LEGACY: ${{ steps.cla-status.outputs.legacy_files }}
+          EDITED: ${{ steps.cla-status.outputs.edited_files }}
         with:
           script: |
             const prNumber = context.payload.pull_request.number;
@@ -173,29 +162,40 @@ jobs:
             const unlicensed = JSON.parse(process.env.UNLICENSED || '[]');
             const licensed = JSON.parse(process.env.LICENSED || '[]');
             const legacy = JSON.parse(process.env.LEGACY || '[]');
+            const edited = JSON.parse(process.env.EDITED || '[]');
+            const note = e => e.license ? `\`${e.license}\` (recorded for ${e.author})`
+              : e.status === 'awaiting' ? `awaiting consent from ${e.author}` : 'no record yet';
 
-            let body = `<!-- BAR-CLA-BOT -->\n@${prAuthor} — a **License Selection** section has been added to the PR description above ☝️\n\n`;
-            body += `Tick one license under **All files** to cover every file, or expand a file to choose for it alone, then post \`/confirm-license\`.\n\n`;
-            body += `### ❌ New files requiring a license declaration (${unlicensed.length})\n`;
-            for (const f of unlicensed) body += `- \`${f}\`\n`;
+            let body = `<!-- BAR-CLA-BOT -->\n`;
+            if (unlicensed.length > 0) {
+              body += `@${prAuthor} — a **License Selection** section has been added to the PR description above ☝️\n\n`;
+              body += `Tick one choice under **All new files** to cover every new file, or expand a file to choose for it alone, then post \`/confirm-license\`.\n\n`;
+              body += `If a file is a recolour, resize or edit of art already in the repository, tick **Derived from** instead of a license: it keeps the original file's author and license.\n\n`;
+              body += `### ❌ New files requiring a license declaration (${unlicensed.length})\n`;
+              for (const f of unlicensed) body += `- \`${f}\`\n`;
+            } else {
+              body += `@${prAuthor} — this PR edits existing art. Nothing to do unless a file was remade from scratch.\n`;
+            }
             if (licensed.length > 0) {
-              body += `\n### ✅ Files already licensed (${licensed.length})\n`;
+              body += `\n### ✅ Files already covered (${licensed.length})\n`;
               for (const lf of licensed) {
                 const moved = lf.renamed_from ? ` (moved from \`${lf.renamed_from}\`)` : '';
-                body += `- \`${lf.file}\` — \`${lf.license}\` (recorded for ${lf.author})${moved}\n`;
+                const what = lf.derived_from ? `derived from \`${lf.derived_from}\`` : `\`${lf.license}\` (recorded for ${lf.author})`;
+                body += `- \`${lf.file}\` — ${what}${moved}\n`;
               }
+            }
+            if (edited.length > 0) {
+              body += `\n### ✏️ Existing files edited (${edited.length})\n`;
+              for (const e of edited) body += `- \`${e.file}\` — ${note(e)}\n`;
+              body += `\nEdits keep each file's author and license, also when someone else made the edit. If a file was **remade from scratch**, tick that in its block under **Edited existing files** in the PR description, pick a license (and the maker, if not you), then post \`/confirm-license\`.\n`;
             }
             if (legacy.length > 0) {
-              body += `\n### ℹ️ Existing assets edited, license unchanged (${legacy.length})\n`;
-              for (const lf of legacy) {
-                const note = lf.status === 'awaiting'
-                  ? `awaiting consent from ${lf.author}`
-                  : 'no record yet; covered by the retroactive audit';
-                body += `- \`${lf.file}\` — ${note}\n`;
-              }
-              body += `\nIf you rebuilt any of these from scratch, say so with \`I replaced these files from scratch\`.\n`;
+              body += `\n### ℹ️ Moved, no record yet (${legacy.length})\n`;
+              for (const lf of legacy) body += `- \`${lf.file}\` — ${note(lf)}\n`;
             }
-            body += `\nPost a comment with:\n\`\`\`\n/confirm-license\n\`\`\`\nEach file can have a different license and a different original author.`;
+            if (unlicensed.length > 0) {
+              body += `\nPost a comment with:\n\`\`\`\n/confirm-license\n\`\`\`\nEach file can have a different license and a different original author.`;
+            }
 
             const comments = await github.rest.issues.listComments({
               owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
@@ -209,24 +209,33 @@ jobs:
 
       - name: Set commit status
         uses: actions/github-script@v7
+        env:
+          STATUS: ${{ steps.cla-status.outputs.status }}
+          UNLICENSED_COUNT: ${{ steps.cla-status.outputs.unlicensed_count }}
+          EDITED_COUNT: ${{ steps.cla-status.outputs.edited_count }}
+          PENDING: ${{ steps.cla-status.outputs.pending_authors }}
+          TOTAL: ${{ needs.detect-assets.outputs.art_files_count }}
         with:
           script: |
             const lib = require(`${process.env.GITHUB_WORKSPACE}/.licensing/.github/scripts/licensing.js`);
             const cfg = lib.loadConfig();
-            const status = '${{ steps.cla-status.outputs.status }}';
-            const allLicensed = status === 'all_licensed';
-            const unlicensedCount = parseInt('${{ steps.cla-status.outputs.unlicensed_count }}', 10) || 0;
-            const totalCount = parseInt('${{ needs.detect-assets.outputs.art_files_count }}', 10) || 0;
+            const status = process.env.STATUS;
+            const unlicensed = parseInt(process.env.UNLICENSED_COUNT, 10) || 0;
+            const edited = parseInt(process.env.EDITED_COUNT, 10) || 0;
+            const total = parseInt(process.env.TOTAL, 10) || 0;
             const branch = context.payload.repository.default_branch;
+            const description = status === 'needs_choice'
+              ? `${unlicensed} of ${total} art file(s) need a choice — tick a box then post /confirm-license`
+              : status === 'awaiting_authorship'
+                ? `Awaiting authorship confirmation from: ${process.env.PENDING}`
+                : `All ${total} art file(s) covered` + (edited ? `; ${edited} edited file(s) keep their record` : '');
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
               repo: context.repo.repo,
               sha: context.payload.pull_request.head.sha,
-              state: allLicensed ? 'success' : 'failure',
+              state: status === 'covered' ? 'success' : 'failure',
               target_url: `https://github.com/${context.repo.owner}/${context.repo.repo}/blob/${branch}/${cfg.legal_dir}/CLA.md`,
-              description: allLicensed
-                ? `All ${totalCount} art file(s) covered`
-                : `${unlicensedCount} of ${totalCount} art file(s) need a license — tick a box then post /confirm-license`,
+              description,
               context: cfg.status_context,
             });
 
@@ -271,50 +280,6 @@ jobs:
               context: cfg.status_context,
             });
 
-  # Job 4: flag PRs that modify existing art assets
-  flag-asset-replacement:
-    needs: detect-assets
-    if: >-
-      github.event_name == 'pull_request_target' &&
-      needs.detect-assets.outputs.has_replaced_art_assets == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-      statuses: write
-    steps:
-      - name: Apply label and post replacement warning
-        uses: actions/github-script@v7
-        env:
-          REPLACED: ${{ needs.detect-assets.outputs.replaced_art_files_list }}
-        with:
-          script: |
-            const prNumber = context.payload.pull_request.number;
-            const prAuthor = context.payload.pull_request.user.login;
-            const prBody = context.payload.pull_request.body || '';
-            const declaredFullReplacement = /- \[x\] I created all modified files entirely from scratch/i.test(prBody);
-
-            const comments = await github.rest.issues.listComments({
-              owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-            });
-            if (comments.data.find(c => c.user.type === 'Bot' && c.body.includes('<!-- BAR-ASSET-REPLACE-BOT -->'))) return;
-
-            const fileList = (process.env.REPLACED || '').split('\n')
-              .filter(f => f.trim())
-              .map(f => '- `' + f.trim() + '`')
-              .join('\n');
-
-            const label = declaredFullReplacement ? 'asset: replaced' : 'needs-licensing-review';
-            try {
-              await github.rest.issues.addLabels({ owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber, labels: [label] });
-            } catch (e) {
-              console.log(`Could not add label: ${e.message}`);
-            }
-            const body = declaredFullReplacement
-              ? `<!-- BAR-ASSET-REPLACE-BOT -->\n### Full Replacement Declared\n\n@${prAuthor} has declared that all modified files were created entirely from scratch. License ownership will be assigned to @${prAuthor} for these files:\n\n${fileList}\n\nA maintainer will do a final confirmation before merge.`
-              : `<!-- BAR-ASSET-REPLACE-BOT -->\n### Modified Existing Art Assets Detected\n\n@${prAuthor}, this PR modifies **existing** art/audio files:\n\n${fileList}\n\n**Please clarify the nature of your changes** by replying with one of:\n\n- If you **built these files entirely from scratch** (no prior author's work remains), reply with:\n  \`\`\`\n  I replaced these files from scratch\n  \`\`\`\n  License ownership will be reassigned to you.\n\n- If you **fixed, tweaked, or iterated** on someone else's work, no action is needed.\n  The original author's license will be preserved and a maintainer will review.\n\nThis PR has been labelled **needs-licensing-review**.`;
-            await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber, body });
-
   # Job 5: comment commands
   process-comment:
     if: >-
@@ -337,37 +302,8 @@ jobs:
           script: |
             const body = context.payload.comment.body.trim().toLowerCase();
             core.setOutput('commenter', context.payload.comment.user.login);
-            core.setOutput('full_replacement', body === 'i replaced these files from scratch' ? 'true' : 'false');
             core.setOutput('confirm_license', body === '/confirm-license' ? 'true' : 'false');
             core.setOutput('confirm_authorship', body === '/confirm-authorship' ? 'true' : 'false');
-
-      - name: Handle full-replacement declaration comment
-        if: steps.parse-comment.outputs.full_replacement == 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const prNumber = context.payload.issue.number;
-            const commenter = '${{ steps.parse-comment.outputs.commenter }}';
-            const pr = await github.rest.pulls.get({ owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber });
-            if (commenter.toLowerCase() !== pr.data.user.login.toLowerCase()) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `<!-- BAR-ASSET-REPLACE-BOT -->\nOnly the PR author (**${pr.data.user.login}**) can declare asset replacement. @${commenter}, this declaration was not recorded.`,
-              });
-              return;
-            }
-            try {
-              await github.rest.issues.removeLabel({ owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber, name: 'needs-licensing-review' });
-            } catch (e) { /* label may not exist */ }
-            try {
-              await github.rest.issues.addLabels({ owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber, labels: ['asset: replaced'] });
-            } catch (e) {
-              console.log(`Could not add label: ${e.message}`);
-            }
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-              body: `<!-- BAR-ASSET-REPLACE-BOT -->\n### Full Replacement Declared\n\n@${commenter} has confirmed these files were created entirely from scratch. License ownership will be reassigned to @${commenter}.\n\nA maintainer will do a final confirmation before merge.`,
-            });
 
       - name: Checkout for CLA commands
         if: >-
@@ -455,33 +391,53 @@ jobs:
               owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber, per_page: 100,
             });
             const c = lib.classifyPrFiles(files, ledgers, cfg);
-            // Recordable: new files, plus intent records this PR already owns.
-            const updatable = c.licensed.filter(x => x.status === 'intent' && x.pr === prNumber).map(x => x.file);
-            const locked = c.licensed.filter(x => !(x.status === 'intent' && x.pr === prNumber));
-            const recordable = [...c.needsLicense, ...updatable];
-            if (recordable.length === 0) {
+            // Recordable: new files, intent records this PR already owns, and edited files marked remade.
+            const editedSet = new Set(c.edited.map(e => e.file));
+            const remade = [...editedSet].filter(f => selections.get(f) && selections.get(f).remade);
+            const updatable = c.licensed.filter(x => x.status === 'intent' && x.pr === prNumber && !editedSet.has(x.file)).map(x => x.file);
+            const locked = c.licensed.filter(x => !(x.status === 'intent' && x.pr === prNumber) && !editedSet.has(x.file));
+            const recordable = [...c.needsLicense, ...updatable, ...remade];
+            // A remade mark that was unticked drops its intent.
+            const before = signatures.length;
+            ledgers.signatures = signatures.filter(s => !(s.pr === prNumber && s.status === 'intent' && s.remade && !remade.includes(s.file)));
+            const dropped = before - ledgers.signatures.length;
+            if (recordable.length === 0 && !dropped) {
               await say(`@${prAuthor} — nothing in this PR needs a license declaration from you.`);
               return;
             }
 
-            const resolve = f => selections.get(f) || (selections.size === 1 ? [...selections.values()][0] : null);
+            const bad = [];
+            for (const file of recordable) {
+              const sel = selections.get(file);
+              if (!sel || !sel.derivedFrom) continue;
+              const src = lib.recordFor(sel.derivedFrom, ledgers);
+              if (!src || src.source !== 'assignment') bad.push(`- \`${file}\`: \`${sel.derivedFrom}\` is not in the license ledger; check the path`);
+            }
+            if (bad.length > 0) {
+              await say(`@${prAuthor} — fix the following file(s) in the license selection, then post \`/confirm-license\` again:\n\n` + bad.join('\n'));
+              return;
+            }
+
             const now = new Date().toISOString();
             const missing = [];
             const recorded = [];
             for (const file of recordable) {
-              const sel = resolve(file);
+              const sel = selections.get(file);
               if (!sel) { missing.push(file); continue; }
               const isProxy = sel.creditedAuthor !== null;
-              let rec = signatures.find(s => s.file === file && s.status === 'intent' && s.pr === prNumber);
+              let rec = ledgers.signatures.find(s => s.file === file && s.status === 'intent' && s.pr === prNumber);
               if (!rec) {
                 rec = { file, status: 'intent', pr: prNumber };
-                signatures.push(rec);
+                ledgers.signatures.push(rec);
               }
+              const src = sel.derivedFrom ? lib.recordFor(sel.derivedFrom, ledgers) : null;
               rec.github_username = isProxy ? sel.creditedAuthor : prAuthor;
-              rec.license = sel.license;
+              rec.license = src ? src.license : sel.license;
               rec.signed_at = now;
               rec.source = 'confirm-license-command';
               delete rec.authorship_confirmed_at;
+              if (src) rec.derived_from = sel.derivedFrom; else delete rec.derived_from;
+              if (sel.remade) rec.remade = true; else delete rec.remade;
               if (isProxy) {
                 rec.proxy_submitter = prAuthor;
                 rec.proxy_status = 'pending-author-confirmation';
@@ -489,7 +445,10 @@ jobs:
                 delete rec.proxy_submitter;
                 delete rec.proxy_status;
               }
-              recorded.push({ file, license: sel.license, creditedAuthor: sel.creditedAuthor });
+              recorded.push({
+                file, license: rec.license, creditedAuthor: sel.creditedAuthor, remade: sel.remade,
+                derivedFrom: sel.derivedFrom, sourceAuthor: src ? src.author : null, sourceStatus: src ? src.status : null,
+              });
             }
             lib.saveLedgers(cfg, ledgers, ['signatures']);
 
@@ -502,7 +461,7 @@ jobs:
             core.setOutput('cl_pr_sha', pr.data.head.sha);
             core.setOutput('cl_pr_number', String(prNumber));
             core.setOutput('cl_author', prAuthor);
-            core.setOutput('cl_summary', [...new Set(recorded.map(m => m.license))].join('+'));
+            core.setOutput('cl_summary', [...new Set(recorded.map(m => m.derivedFrom ? 'derived' : m.license))].join('+') || 'remade unmarked');
             core.setOutput('cl_recorded_meta', JSON.stringify(recorded));
             core.setOutput('cl_already_licensed', JSON.stringify(locked));
             core.setOutput('cl_legacy', JSON.stringify(c.legacy));
@@ -548,10 +507,19 @@ jobs:
             body += pending.length
               ? `⏳ @${author} — license selections recorded, waiting for authorship confirmation from: ${pending.map(a => `@${a}`).join(', ')}\n\n`
               : `✅ @${author} — license selections recorded.\n\n`;
+            const line = m => {
+              if (m.derivedFrom) {
+                const keeps = m.license ? `\`${m.license}\`` : m.sourceStatus === 'awaiting' ? 'awaiting consent' : 'no license yet';
+                return `- \`${m.file}\` — derived from \`${m.derivedFrom}\`: keeps ${m.sourceAuthor || 'its author'}, ${keeps}\n`;
+              }
+              return `- \`${m.file}\` — \`${m.license}\`${m.remade ? ' — remade from scratch' : ''}${m.creditedAuthor ? ` — credited to @${m.creditedAuthor} ⏳` : ''}\n`;
+            };
             body += `### Files covered (${recorded.length})\n`;
             body += recorded.length > LIMIT
               ? `Files covered: ${recorded.length} — see the **Files changed** tab for the full list.\n`
-              : recorded.map(m => `- \`${m.file}\` — \`${m.license}\`${m.creditedAuthor ? ` — credited to @${m.creditedAuthor} ⏳` : ''}\n`).join('');
+              : recorded.map(line).join('');
+            const derivedCount = recorded.filter(m => m.derivedFrom).length;
+            if (derivedCount) body += `\n${derivedCount} derived file(s) keep the author and license of their source; your changes to them are contributed under the same license.\n`;
             if (locked.length > 0) {
               body += `\n### Already licensed (${locked.length})\n`;
               for (const lf of locked) body += `- \`${lf.file}\` — \`${lf.license}\` (recorded for ${lf.author})\n`;
@@ -584,14 +552,23 @@ jobs:
               });
               return;
             }
-            const unique = [...new Set(recorded.map(m => m.license))];
+            const unique = [...new Set(recorded.filter(m => !m.derivedFrom).map(m => m.license))];
+            const what = recorded.length === 0 ? 'nothing new' : unique.length === 0 ? 'derived files follow their sources' : unique.length === 1 ? unique[0] : 'per-file (mixed)';
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner, repo: context.repo.repo, sha, state: 'success', target_url,
-              description: `License intent: ${unique.length === 1 ? unique[0] : 'per-file (mixed)'} — finalizes on merge`,
+              description: `License intent: ${what} — finalizes on merge`,
               context: cfg.status_context,
             });
-            // Labels mirror the set of licenses chosen in this PR.
-            const wanted = new Set(unique.map(id => lib.licenseLabel(id, cfg)));
+            const replacedLabel = 'asset: replaced';
+            try {
+              if (recorded.some(m => m.remade)) {
+                await github.rest.issues.addLabels({ owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber, labels: [replacedLabel] });
+              } else {
+                await github.rest.issues.removeLabel({ owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber, name: replacedLabel });
+              }
+            } catch (e) { /* label absent */ }
+            // Labels mirror the set of licenses recorded in this PR, derived files included.
+            const wanted = new Set([...new Set(recorded.map(m => m.license).filter(Boolean))].map(id => lib.licenseLabel(id, cfg)));
             for (const label of lib.allLicenseLabels(cfg)) {
               try {
                 if (wanted.has(label)) {
@@ -842,14 +819,39 @@ jobs:
 
             const assigned = new Set(ledgers.assignments.map(a => a.file));
             const now = new Date().toISOString();
+            const date = now.slice(0, 10);
             let promoted = 0, written = 0;
             for (const s of ledgers.signatures) {
               if (s.pr !== prNumber || s.status !== 'intent') continue;
               s.status = 'confirmed';
               s.confirmed_at = now;
               promoted++;
-              if (assigned.has(s.file)) continue;
-              const entry = { file: s.file, license: s.license, contributor: lib.ledgerNameFor(s.github_username, cfg), pr: prNumber, date: now.slice(0, 10) };
+              if (s.derived_from && renameMap.has(s.derived_from)) s.derived_from = renameMap.get(s.derived_from);
+              const name = lib.ledgerNameFor(s.github_username, cfg);
+              let entry;
+              if (s.remade) {
+                // Remade from scratch: the new maker replaces the old row.
+                const old = ledgers.assignments.find(a => a.file === s.file);
+                entry = old || { file: s.file };
+                if (old) entry.replaces = { contributor: old.contributor || '', license: old.license || '' };
+                for (const k of ['status', 'source', 'derived_from', 'modified_by', 'submitted_by']) delete entry[k];
+                Object.assign(entry, { license: s.license, contributor: name, pr: prNumber, date });
+                if (s.proxy_submitter) entry.submitted_by = lib.ledgerNameFor(s.proxy_submitter, cfg);
+                if (old) { written++; const t = lib.artTopForPath(s.file, cfg); if (t) tops.add(t); continue; }
+              } else if (assigned.has(s.file)) {
+                continue;
+              } else if (s.derived_from) {
+                // Derived: the source's author and license, read now so consent given meanwhile counts.
+                const src = ledgers.assignments.find(a => a.file === s.derived_from);
+                entry = { file: s.file, license: src ? src.license || '' : '', contributor: src && src.contributor ? src.contributor : name };
+                if (entry.contributor !== name) entry.modified_by = name;
+                entry.derived_from = s.derived_from;
+                Object.assign(entry, { pr: prNumber, date });
+                if (!entry.license) entry.status = 'awaiting_license';
+                if (!src) console.log(`warning: source ${s.derived_from} of ${s.file} has no row; credited to ${name}`);
+              } else {
+                entry = { file: s.file, license: s.license, contributor: name, pr: prNumber, date };
+              }
               if (s.proxy_submitter) entry.submitted_by = lib.ledgerNameFor(s.proxy_submitter, cfg);
               ledgers.assignments.push(entry);
               assigned.add(s.file);
